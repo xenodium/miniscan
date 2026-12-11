@@ -40,3 +40,7 @@ miniscan -O      # same, then open the PDF
 
 See `miniscan --help` for all options (output folder, file name, colour mode,
 resolution, OCR language, single-sided, Tesseract OCR, and more).
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
