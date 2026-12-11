@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scan: feed every page in the ScanSnap's document feeder into one
+# miniscan: feed every page in the ScanSnap's document feeder into one
 # cropped, upright, searchable PDF.
 #
 # Pipeline: scanimage (SANE) -> JPEG (sips) -> img2pdf -> ocrmypdf
@@ -14,7 +14,7 @@
 # plugin, run in an isolated uv environment.
 # --with-tesseract-ocr uses Homebrew's ocrmypdf with Tesseract instead.
 #
-# Requires Homebrew. Run `scan --setup` once to install everything, and
+# Requires Homebrew. Run `miniscan --setup` once to install everything, and
 # again whenever you want to update.
 
 set -euo pipefail
@@ -68,7 +68,8 @@ Options:
   -m MODE     Color | Gray | Lineart (default: $MODE, env SCAN_MODE)
   -r DPI      Resolution (default: $DPI, env SCAN_DPI)
   -q QUALITY  JPEG quality 1-100 (default: $QUALITY, env SCAN_QUALITY)
-  -l LANGS    OCR languages, e.g. eng or eng+spa (default: $LANGS, env SCAN_LANG)
+  -l LANGS    OCR languages, e.g. eng or eng+spa
+              (default: $LANGS, env SCAN_LANG)
   -b PERCENT  Skip pages with less than PERCENT dark pixels; 0 keeps all
               (default: $SKIP_BLANK, env SCAN_SKIP_BLANK)
   -s          Single-sided (front only) instead of duplex
@@ -83,8 +84,10 @@ Options:
 EOF
 }
 
-die() { echo "scan: $*" >&2; exit 1; }
-log() { echo "scan: $*" >&2; }
+die() {
+  echo "miniscan: $*" >&2; exit 1
+}
+log() { echo "miniscan: $*" >&2; }
 
 # Translate long options into short ones for getopts.
 args=()
@@ -93,7 +96,10 @@ for arg in "$@"; do
     --with-tesseract-ocr) args+=(-T) ;;
     --setup) args+=(-S) ;;
     --help) args+=(-h) ;;
-    --*) echo "scan: unknown option $arg" >&2; usage >&2; exit 2 ;;
+    --*)
+      echo "miniscan: unknown option $arg" >&2
+      usage >&2; exit 2
+      ;;
     *) args+=("$arg") ;;
   esac
 done
@@ -114,12 +120,16 @@ while getopts "o:n:m:r:q:l:b:d:sxTSOh" opt; do
     T) ENGINE=tesseract ;;
     S) SETUP=1 ;;
     O) OPEN=1 ;;
-    h) usage; exit 0 ;;
-    *) usage >&2; exit 2 ;;
+    h)
+      usage; exit 0
+      ;;
+    *)
+      usage >&2; exit 2
+      ;;
   esac
 done
 
-if (( SETUP )); then
+if ((SETUP)); then
   command -v brew >/dev/null || die "Homebrew is required: https://brew.sh"
   log "installing/updating Homebrew packages: ${BREW_DEPS[*]}"
   # brew install also upgrades packages that are already installed but
@@ -140,21 +150,21 @@ missing=()
 for cmd in scanimage img2pdf; do
   command -v "$cmd" >/dev/null || missing+=("$cmd")
 done
-if (( OCR )); then
+if ((OCR)); then
   if [[ "$ENGINE" == apple ]]; then
     if ! command -v uv >/dev/null; then
       missing+=(uv)
     # --offline: succeeds only if uv already has the OCR packages
     # cached, so the first scan after setup can't stall on a download.
     elif ! uv run --isolated --no-project --offline "${UV_DEPS[@]}" \
-           ocrmypdf --version >/dev/null 2>&1; then
+      ocrmypdf --version >/dev/null 2>&1; then
       missing+=("ocrmypdf-appleocr (uv)")
     fi
   else
     command -v ocrmypdf >/dev/null || missing+=(ocrmypdf)
   fi
 fi
-if (( ${#missing[@]} )); then
+if ((${#missing[@]})); then
   die "missing: ${missing[*]}. Run '$(basename "$0") --setup' to install."
 fi
 
@@ -190,7 +200,8 @@ if [[ -z "$DEVICE" ]]; then
   # The ID includes the serial number (e.g. fujitsu:ScanSnap iX500:1234567),
   # so look it up rather than hardcoding it. -f prints just the device IDs.
   DEVICE="$(grep -m1 '^fujitsu:' < <(scanimage -f '%d%n' 2>/dev/null) || true)"
-  [[ -n "$DEVICE" ]] || die "no ScanSnap found. Is it on and plugged in, and are ScanSnap Home / NAPS2 closed?"
+  [[ -n "$DEVICE" ]] || die "no ScanSnap found. Is it on and plugged in," \
+    "and are ScanSnap Home / NAPS2 closed?"
 fi
 
 mkdir -p "$OUT_DIR"
@@ -198,7 +209,7 @@ mkdir -p "$OUT_DIR"
 OUT="$OUT_DIR/$NAME.pdf"
 [[ ! -e "$OUT" ]] || die "$OUT already exists"
 
-WORK="$(mktemp -d -t scan)"
+WORK="$(mktemp -d -t miniscan)"
 trap 'rm -rf "$WORK"' EXIT
 
 scan_opts=(
@@ -235,7 +246,7 @@ scanimage "${scan_opts[@]}" 2>"$WORK/scanimage.log" || true
 
 shopt -s nullglob
 pages=("$WORK"/p*.tif)
-if (( ${#pages[@]} == 0 )); then
+if ((${#pages[@]} == 0)); then
   cat "$WORK/scanimage.log" >&2
   die "no pages scanned. Is there paper in the feeder?"
 fi
@@ -253,18 +264,19 @@ done
 # one page per image, sized from the image's DPI.
 img2pdf "${jpgs[@]}" -o "$WORK/raw.pdf"
 
-if (( OCR )); then
+if ((OCR)); then
   log "running OCR ($ENGINE, $LANGS)"
   if ! ocr "$WORK/raw.pdf" "$OUT"; then
     # Keep the scan so the paper doesn't need feeding again.
     rm -f "$OUT"
     cp "$WORK/raw.pdf" "$OUT_DIR/$NAME.no-ocr.pdf"
-    die "OCR failed ($ENGINE). Scan kept without text as $OUT_DIR/$NAME.no-ocr.pdf; retry with --with-tesseract-ocr or -x"
+    die "OCR failed ($ENGINE). Scan kept without text as" \
+      "$OUT_DIR/$NAME.no-ocr.pdf; retry with --with-tesseract-ocr or -x"
   fi
 else
   cp "$WORK/raw.pdf" "$OUT"
 fi
 
 echo "$OUT"
-(( OPEN )) && open "$OUT"
+((OPEN)) && open "$OUT"
 exit 0
