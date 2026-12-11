@@ -48,6 +48,8 @@ DPI="${SCAN_DPI:-300}"
 # uncompressed scan is ~16MB per page.
 QUALITY="${SCAN_QUALITY:-80}"
 # OCR language(s), Tesseract-style codes (also accepted by appleocr).
+# Add jpn (e.g. eng+jpn) for Japanese; with only eng, Japanese text gets
+# a space between every character, which breaks search.
 LANGS="${SCAN_LANG:-eng}"
 # Duplex by default: scanning both sides costs no extra time on the
 # iX500, and blank backs are dropped by SKIP_BLANK.
@@ -162,7 +164,9 @@ fi
 
 # Check everything up front so a missing tool doesn't waste a scan.
 missing=()
-for cmd in scanimage img2pdf; do
+# tesseract is needed in Apple mode too: appleocr relies on it to detect
+# page orientation (--rotate-pages).
+for cmd in scanimage img2pdf tesseract; do
   command -v "$cmd" >/dev/null || missing+=("$cmd")
 done
 if ((OCR)); then
@@ -199,13 +203,25 @@ ocr() {
   # Not used: --deskew (the scanner driver already straightens pages,
   # see swdeskew) and --optimize (no gain on already-compressed JPEGs).
   if [[ "$ENGINE" == apple ]]; then
+    # Apple has two recognisers, each better at one thing:
+    # - accurate: respects the requested languages, so English stays in
+    #   the Latin alphabet. livetext slipped in look-alike letters from
+    #   other alphabets (a Cyrillic "В" for "B", which breaks search).
+    #   But it can't read Chinese/Japanese/Korean alongside English.
+    # - livetext: reads CJK and Latin together well.
+    # So use livetext only when a CJK language is requested.
+    local mode=accurate
+    case "+$LANGS+" in
+      *+jpn+* | *+kor+* | *+chi_sim+* | *+chi_tra+*) mode=livetext ;;
+    esac
     # --isolated: don't reuse or modify any other uv environment.
     # --no-project: ignore any pyproject.toml in the current directory.
     # appleocr: cleaner and more accurate than Tesseract on our tests
     # (no junk from textures/barcodes, better on codes and logos), and
     # about 4x faster.
     uv run --isolated --no-project "${UV_DEPS[@]}" \
-      ocrmypdf --ocr-engine appleocr "${common[@]}" "$@"
+      ocrmypdf --ocr-engine appleocr --appleocr-recognition-mode "$mode" \
+      "${common[@]}" "$@"
   else
     ocrmypdf "${common[@]}" "$@"
   fi
@@ -281,13 +297,19 @@ img2pdf "${jpgs[@]}" -o "$WORK/raw.pdf"
 
 if ((OCR)); then
   log "running OCR ($ENGINE, $LANGS)"
-  if ! ocr "$WORK/raw.pdf" "$OUT"; then
+  if ! ocr "$WORK/raw.pdf" "$OUT" 2>"$WORK/ocr.log"; then
+    cat "$WORK/ocr.log" >&2
     # Keep the scan so the paper doesn't need feeding again.
     rm -f "$OUT"
     cp "$WORK/raw.pdf" "$OUT_DIR/$NAME.no-ocr.pdf"
     die "OCR failed ($ENGINE). Scan kept without text as" \
       "$OUT_DIR/$NAME.no-ocr.pdf; retry with --with-tesseract-ocr or -x"
   fi
+  # Hide Tesseract's orientation-detection complaints about pages with
+  # too little text (photos, stickers). They're harmless: such pages are
+  # just left as scanned. Show anything else.
+  grep -vE '\[tesseract\] (Too few characters|Error during processing)' \
+    "$WORK/ocr.log" >&2 || true
 else
   cp "$WORK/raw.pdf" "$OUT"
 fi
