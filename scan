@@ -5,7 +5,12 @@
 #
 # Pipeline: scanimage (SANE) -> JPEG (sips) -> img2pdf -> ocrmypdf
 #
-# Requires: brew install sane-backends img2pdf ocrmypdf
+# OCR uses Apple's Vision framework through the ocrmypdf-appleocr
+# plugin, run in an isolated uv environment with pinned versions.
+# --with-tesseract-ocr uses Homebrew's ocrmypdf with Tesseract instead.
+#
+# Requires: brew install sane-backends img2pdf uv
+#           brew install ocrmypdf   (only for --with-tesseract-ocr)
 
 set -euo pipefail
 
@@ -20,7 +25,12 @@ SOURCE="ADF Duplex"
 SKIP_BLANK="${SCAN_SKIP_BLANK:-5}"
 NAME=""
 OCR=1
+ENGINE=apple
 OPEN=0
+
+# Pinned so OCR behaviour doesn't change under you. Bump deliberately.
+OCRMYPDF_VERSION="17.15.1"
+APPLEOCR_VERSION="0.4.2"
 
 usage() {
   cat <<EOF
@@ -40,6 +50,8 @@ Options:
   -s          Single-sided (front only) instead of duplex
   -d DEVICE   SANE device (default: auto-detect, env SCAN_DEVICE)
   -x          Skip OCR
+  --with-tesseract-ocr
+              OCR with Tesseract (Homebrew ocrmypdf) instead of Apple Vision
   -O          Open the PDF when done
   -h          Show this help
 EOF
@@ -48,7 +60,19 @@ EOF
 die() { echo "scan: $*" >&2; exit 1; }
 log() { echo "scan: $*" >&2; }
 
-while getopts "o:n:m:r:q:l:b:d:sxOh" opt; do
+# Translate long options into short ones for getopts.
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    --with-tesseract-ocr) args+=(-T) ;;
+    --help) args+=(-h) ;;
+    --*) echo "scan: unknown option $arg" >&2; usage >&2; exit 2 ;;
+    *) args+=("$arg") ;;
+  esac
+done
+set -- ${args[@]+"${args[@]}"}
+
+while getopts "o:n:m:r:q:l:b:d:sxTOh" opt; do
   case "$opt" in
     o) OUT_DIR="$OPTARG" ;;
     n) NAME="$OPTARG" ;;
@@ -60,6 +84,7 @@ while getopts "o:n:m:r:q:l:b:d:sxOh" opt; do
     d) DEVICE="$OPTARG" ;;
     s) SOURCE="ADF Front" ;;
     x) OCR=0 ;;
+    T) ENGINE=tesseract ;;
     O) OPEN=1 ;;
     h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
@@ -67,11 +92,29 @@ while getopts "o:n:m:r:q:l:b:d:sxOh" opt; do
 done
 
 for cmd in scanimage sips img2pdf; do
-  command -v "$cmd" >/dev/null || die "missing '$cmd' (brew install sane-backends img2pdf ocrmypdf)"
+  command -v "$cmd" >/dev/null || die "missing '$cmd' (brew install sane-backends img2pdf)"
 done
 if (( OCR )); then
-  command -v ocrmypdf >/dev/null || die "missing 'ocrmypdf' (brew install ocrmypdf), or use -x"
+  if [[ "$ENGINE" == apple ]]; then
+    command -v uv >/dev/null || die "missing 'uv' (brew install uv), or use --with-tesseract-ocr"
+  else
+    command -v ocrmypdf >/dev/null || die "missing 'ocrmypdf' (brew install ocrmypdf)"
+  fi
 fi
+
+ocr() {
+  # Threshold 0: always rotate to the best-guess orientation. Sparse
+  # pages like envelopes otherwise stay sideways and OCR as garbage.
+  local common=(--rotate-pages --rotate-pages-threshold 0 -l "$LANGS" --quiet)
+  if [[ "$ENGINE" == apple ]]; then
+    uv run --isolated --no-project \
+      --with "ocrmypdf==$OCRMYPDF_VERSION" \
+      --with "ocrmypdf-appleocr==$APPLEOCR_VERSION" \
+      ocrmypdf --ocr-engine appleocr "${common[@]}" "$@"
+  else
+    ocrmypdf "${common[@]}" "$@"
+  fi
+}
 
 if [[ -z "$DEVICE" ]]; then
   DEVICE="$(grep -m1 '^fujitsu:' < <(scanimage -f '%d%n' 2>/dev/null) || true)"
@@ -113,13 +156,12 @@ done
 img2pdf "${jpgs[@]}" -o "$WORK/raw.pdf"
 
 if (( OCR )); then
-  log "running OCR ($LANGS)"
-  # Threshold 0: always rotate to the best-guess orientation. Sparse
-  # pages like envelopes otherwise stay sideways and OCR as garbage.
-  if ! ocrmypdf --rotate-pages --rotate-pages-threshold 0 -l "$LANGS" \
-         --quiet "$WORK/raw.pdf" "$OUT"; then
-    log "OCR failed; saving without a text layer"
-    cp "$WORK/raw.pdf" "$OUT"
+  log "running OCR ($ENGINE, $LANGS)"
+  if ! ocr "$WORK/raw.pdf" "$OUT"; then
+    # Keep the scan so the paper doesn't need feeding again.
+    rm -f "$OUT"
+    cp "$WORK/raw.pdf" "$OUT_DIR/$NAME.no-ocr.pdf"
+    die "OCR failed ($ENGINE). Scan kept without text as $OUT_DIR/$NAME.no-ocr.pdf; retry with --with-tesseract-ocr or -x"
   fi
 else
   cp "$WORK/raw.pdf" "$OUT"
