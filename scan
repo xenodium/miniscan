@@ -14,8 +14,8 @@
 # plugin, run in an isolated uv environment.
 # --with-tesseract-ocr uses Homebrew's ocrmypdf with Tesseract instead.
 #
-# Requires: brew install sane-backends img2pdf uv
-#           brew install ocrmypdf   (only for --with-tesseract-ocr)
+# Requires Homebrew. Run `scan --setup` once to install everything, and
+# again whenever you want to update.
 
 set -euo pipefail
 
@@ -44,15 +44,16 @@ NAME=""
 OCR=1
 ENGINE=apple
 OPEN=0
-UPDATE=0
+SETUP=0
 
-# Dependencies --update upgrades. uv isn't listed: it was installed
-# independently of this script.
-BREW_DEPS=(sane-backends img2pdf ocrmypdf)
+# Installed and updated by --setup. sane-backends provides scanimage.
+# ocrmypdf here is only used by --with-tesseract-ocr; the default Apple
+# Vision OCR runs its own copy through uv (see UV_DEPS).
+BREW_DEPS=(sane-backends img2pdf uv ocrmypdf)
 # Apple Vision OCR is a Python plugin that must live alongside ocrmypdf,
 # and Homebrew's ocrmypdf is a sealed environment, so uv runs both in a
 # throwaway environment instead. Deliberately unpinned: they update
-# whenever uv re-checks PyPI, or immediately with --update.
+# whenever uv re-checks PyPI, or immediately with --setup.
 UV_DEPS=(--with ocrmypdf --with ocrmypdf-appleocr)
 
 usage() {
@@ -76,8 +77,8 @@ Options:
   --with-tesseract-ocr
               OCR with Tesseract (Homebrew ocrmypdf) instead of Apple Vision
   -O          Open the PDF when done
-  --update    Update dependencies (Homebrew: ${BREW_DEPS[*]};
-              uv: ocrmypdf, ocrmypdf-appleocr) and exit
+  --setup     Install or update all dependencies and exit
+              (Homebrew: ${BREW_DEPS[*]}; uv: ocrmypdf, ocrmypdf-appleocr)
   -h          Show this help
 EOF
 }
@@ -90,7 +91,7 @@ args=()
 for arg in "$@"; do
   case "$arg" in
     --with-tesseract-ocr) args+=(-T) ;;
-    --update) args+=(-U) ;;
+    --setup) args+=(-S) ;;
     --help) args+=(-h) ;;
     --*) echo "scan: unknown option $arg" >&2; usage >&2; exit 2 ;;
     *) args+=("$arg") ;;
@@ -98,7 +99,7 @@ for arg in "$@"; do
 done
 set -- ${args[@]+"${args[@]}"}
 
-while getopts "o:n:m:r:q:l:b:d:sxTUOh" opt; do
+while getopts "o:n:m:r:q:l:b:d:sxTSOh" opt; do
   case "$opt" in
     o) OUT_DIR="$OPTARG" ;;
     n) NAME="$OPTARG" ;;
@@ -111,33 +112,50 @@ while getopts "o:n:m:r:q:l:b:d:sxTUOh" opt; do
     s) SOURCE="ADF Front" ;;
     x) OCR=0 ;;
     T) ENGINE=tesseract ;;
-    U) UPDATE=1 ;;
+    S) SETUP=1 ;;
     O) OPEN=1 ;;
     h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
 
-if (( UPDATE )); then
-  log "updating Homebrew packages: ${BREW_DEPS[*]}"
-  brew upgrade "${BREW_DEPS[@]}"
-  log "updating uv packages: ocrmypdf, ocrmypdf-appleocr"
+if (( SETUP )); then
+  command -v brew >/dev/null || die "Homebrew is required: https://brew.sh"
+  log "installing/updating Homebrew packages: ${BREW_DEPS[*]}"
+  # brew install also upgrades packages that are already installed but
+  # outdated, so this one command covers first-time setup and updates.
+  # Unset HOMEBREW_NO_INSTALL_UPGRADE for this command only, as it would
+  # stop brew install from upgrading.
+  env -u HOMEBREW_NO_INSTALL_UPGRADE brew install "${BREW_DEPS[@]}"
+  log "installing/updating uv packages: ocrmypdf, ocrmypdf-appleocr"
   # --refresh ignores uv's cached package index so the latest versions
   # are fetched; running --version just forces the environment to build.
   uv run --isolated --no-project --refresh "${UV_DEPS[@]}" ocrmypdf --version
-  log "done"
+  log "setup complete"
   exit 0
 fi
 
-for cmd in scanimage sips img2pdf; do
-  command -v "$cmd" >/dev/null || die "missing '$cmd' (brew install sane-backends img2pdf)"
+# Check everything up front so a missing tool doesn't waste a scan.
+missing=()
+for cmd in scanimage img2pdf; do
+  command -v "$cmd" >/dev/null || missing+=("$cmd")
 done
 if (( OCR )); then
   if [[ "$ENGINE" == apple ]]; then
-    command -v uv >/dev/null || die "missing 'uv' (brew install uv), or use --with-tesseract-ocr"
+    if ! command -v uv >/dev/null; then
+      missing+=(uv)
+    # --offline: succeeds only if uv already has the OCR packages
+    # cached, so the first scan after setup can't stall on a download.
+    elif ! uv run --isolated --no-project --offline "${UV_DEPS[@]}" \
+           ocrmypdf --version >/dev/null 2>&1; then
+      missing+=("ocrmypdf-appleocr (uv)")
+    fi
   else
-    command -v ocrmypdf >/dev/null || die "missing 'ocrmypdf' (brew install ocrmypdf)"
+    command -v ocrmypdf >/dev/null || missing+=(ocrmypdf)
   fi
+fi
+if (( ${#missing[@]} )); then
+  die "missing: ${missing[*]}. Run '$(basename "$0") --setup' to install."
 fi
 
 ocr() {
