@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+#
+# scan: feed every page in the ScanSnap's document feeder into one
+# cropped, upright, searchable PDF.
+#
+# Pipeline: scanimage (SANE) -> JPEG (sips) -> img2pdf -> ocrmypdf
+#
+# Requires: brew install sane-backends img2pdf ocrmypdf
+
+set -euo pipefail
+
+# Defaults (each can be overridden by an environment variable or a flag).
+OUT_DIR="${SCAN_DIR:-$HOME/Scans}"
+DEVICE="${SCAN_DEVICE:-}"
+MODE="${SCAN_MODE:-Color}"
+DPI="${SCAN_DPI:-300}"
+QUALITY="${SCAN_QUALITY:-80}"
+LANGS="${SCAN_LANG:-eng}"
+SOURCE="ADF Duplex"
+SKIP_BLANK="${SCAN_SKIP_BLANK:-5}"
+NAME=""
+OCR=1
+OPEN=0
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [options]
+
+Scan all pages in the feeder to a single searchable PDF.
+
+Options:
+  -o DIR      Output directory (default: $OUT_DIR, env SCAN_DIR)
+  -n NAME     File name without .pdf (default: YYYY-MM-DD_HHMMSS)
+  -m MODE     Color | Gray | Lineart (default: $MODE, env SCAN_MODE)
+  -r DPI      Resolution (default: $DPI, env SCAN_DPI)
+  -q QUALITY  JPEG quality 1-100 (default: $QUALITY, env SCAN_QUALITY)
+  -l LANGS    OCR languages, e.g. eng or eng+spa (default: $LANGS, env SCAN_LANG)
+  -b PERCENT  Skip pages with less than PERCENT dark pixels; 0 keeps all
+              (default: $SKIP_BLANK, env SCAN_SKIP_BLANK)
+  -s          Single-sided (front only) instead of duplex
+  -d DEVICE   SANE device (default: auto-detect, env SCAN_DEVICE)
+  -x          Skip OCR
+  -O          Open the PDF when done
+  -h          Show this help
+EOF
+}
+
+die() { echo "scan: $*" >&2; exit 1; }
+log() { echo "scan: $*" >&2; }
+
+while getopts "o:n:m:r:q:l:b:d:sxOh" opt; do
+  case "$opt" in
+    o) OUT_DIR="$OPTARG" ;;
+    n) NAME="$OPTARG" ;;
+    m) MODE="$OPTARG" ;;
+    r) DPI="$OPTARG" ;;
+    q) QUALITY="$OPTARG" ;;
+    l) LANGS="$OPTARG" ;;
+    b) SKIP_BLANK="$OPTARG" ;;
+    d) DEVICE="$OPTARG" ;;
+    s) SOURCE="ADF Front" ;;
+    x) OCR=0 ;;
+    O) OPEN=1 ;;
+    h) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+for cmd in scanimage sips img2pdf; do
+  command -v "$cmd" >/dev/null || die "missing '$cmd' (brew install sane-backends img2pdf ocrmypdf)"
+done
+if (( OCR )); then
+  command -v ocrmypdf >/dev/null || die "missing 'ocrmypdf' (brew install ocrmypdf), or use -x"
+fi
+
+if [[ -z "$DEVICE" ]]; then
+  DEVICE="$(grep -m1 '^fujitsu:' < <(scanimage -f '%d%n' 2>/dev/null) || true)"
+  [[ -n "$DEVICE" ]] || die "no ScanSnap found. Is it on and plugged in, and are ScanSnap Home / NAPS2 closed?"
+fi
+
+mkdir -p "$OUT_DIR"
+[[ -n "$NAME" ]] || NAME="$(date +%F_%H%M%S)"
+OUT="$OUT_DIR/$NAME.pdf"
+[[ ! -e "$OUT" ]] || die "$OUT already exists"
+
+WORK="$(mktemp -d -t scan)"
+trap 'rm -rf "$WORK"' EXIT
+
+log "scanning ($SOURCE, $MODE, ${DPI}dpi) on $DEVICE"
+# scanimage exits non-zero when the feeder runs out of paper, which is
+# the normal way a batch ends, so judge success by the pages produced.
+# page-height is set to the maximum so long pages aren't cut off;
+# swcrop then trims each page to the paper's actual edges.
+scanimage -d "$DEVICE" \
+  --source "$SOURCE" --mode "$MODE" --resolution "$DPI" \
+  --page-height 876 --swcrop=yes --swdeskew=yes --swskip "$SKIP_BLANK" \
+  --format=tiff --batch="$WORK/p%04d.tif" 2>"$WORK/scanimage.log" || true
+
+shopt -s nullglob
+pages=("$WORK"/p*.tif)
+if (( ${#pages[@]} == 0 )); then
+  cat "$WORK/scanimage.log" >&2
+  die "no pages scanned. Is there paper in the feeder?"
+fi
+log "scanned ${#pages[@]} page(s)"
+
+jpgs=()
+for tif in "${pages[@]}"; do
+  jpg="${tif%.tif}.jpg"
+  sips -s format jpeg -s formatOptions "$QUALITY" "$tif" --out "$jpg" >/dev/null
+  jpgs+=("$jpg")
+done
+img2pdf "${jpgs[@]}" -o "$WORK/raw.pdf"
+
+if (( OCR )); then
+  log "running OCR ($LANGS)"
+  # Threshold 0: always rotate to the best-guess orientation. Sparse
+  # pages like envelopes otherwise stay sideways and OCR as garbage.
+  if ! ocrmypdf --rotate-pages --rotate-pages-threshold 0 -l "$LANGS" \
+         --quiet "$WORK/raw.pdf" "$OUT"; then
+    log "OCR failed; saving without a text layer"
+    cp "$WORK/raw.pdf" "$OUT"
+  fi
+else
+  cp "$WORK/raw.pdf" "$OUT"
+fi
+
+echo "$OUT"
+(( OPEN )) && open "$OUT"
+exit 0
