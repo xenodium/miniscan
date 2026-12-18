@@ -36,7 +36,16 @@ Load paper and run:
 ```sh
 miniscan         # duplex, colour, 300dpi, saved to ~/Scans/YYYY-MM-DD_HHMMSS.pdf
 miniscan -O      # same, then open the PDF
+miniscan -A      # don't add what it is to the name (see below)
 ```
+
+By default, the file name also says what the scan is, e.g.
+`2026-12-18_143012 Acme Energy electricity bill.pdf`. Apple Intelligence's
+on-device model (macOS 26+) reads the scan's text and suggests it. Nothing
+leaves the Mac. A small helper gets built with Swift (`xcode-select --install`)
+the first time. Without Swift or Apple Intelligence, scans just keep their
+timestamp name. `-A` or `SCAN_AUTO_NAME=0` turns naming off, and `-a` makes
+it an error if naming can't run.
 
 See `miniscan --help` for all options (output folder, file name, colour mode,
 resolution, OCR language, single-sided, Tesseract OCR, and more).

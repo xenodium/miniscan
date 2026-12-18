@@ -14,6 +14,10 @@
 # plugin, run in an isolated uv environment.
 # --with-tesseract-ocr uses Homebrew's ocrmypdf with Tesseract instead.
 #
+# By default the PDF is also named after its contents, using Apple
+# Intelligence's on-device language model (macOS 26+) through a small
+# Swift helper compiled on first use.
+#
 # Requires Homebrew. Run `miniscan --setup` once to install everything, and
 # again whenever you want to update.
 #
@@ -58,6 +62,10 @@ SOURCE="ADF Duplex"
 # Too high and pages with just a line or two of text get dropped.
 SKIP_BLANK="${SCAN_SKIP_BLANK:-5}"
 NAME=""
+# On by default, but quietly skipped when it can't run (no Swift, Apple
+# Intelligence off, -x). An explicit -a turns those into errors instead.
+AUTO_NAME="${SCAN_AUTO_NAME:-1}"
+AUTO_NAME_ASKED=0
 OCR=1
 ENGINE=apple
 OPEN=0
@@ -82,6 +90,11 @@ Scan all pages in the feeder to a single searchable PDF.
 Options:
   -o DIR      Output directory (default: $OUT_DIR, env SCAN_DIR)
   -n NAME     File name without .pdf (default: YYYY-MM-DD_HHMMSS)
+  -a          Fail if the file can't be named after its contents. Naming
+              is on by default whenever Apple Intelligence is available,
+              e.g. "YYYY-MM-DD_HHMMSS Acme Energy electricity bill"
+  -A          Don't name the file after its contents
+              (env SCAN_AUTO_NAME=0)
   -m MODE     Color | Gray | Lineart (default: $MODE, env SCAN_MODE)
   -r DPI      Resolution (default: $DPI, env SCAN_DPI)
   -q QUALITY  JPEG quality 1-100 (default: $QUALITY, env SCAN_QUALITY)
@@ -111,6 +124,8 @@ args=()
 for arg in "$@"; do
   case "$arg" in
     --with-tesseract-ocr) args+=(-T) ;;
+    --auto-name) args+=(-a) ;;
+    --no-auto-name) args+=(-A) ;;
     --setup) args+=(-S) ;;
     --help) args+=(-h) ;;
     --*)
@@ -122,10 +137,12 @@ for arg in "$@"; do
 done
 set -- ${args[@]+"${args[@]}"}
 
-while getopts "o:n:m:r:q:l:b:d:sxTSOh" opt; do
+while getopts "o:n:m:r:q:l:b:d:aAsxTSOh" opt; do
   case "$opt" in
     o) OUT_DIR="$OPTARG" ;;
     n) NAME="$OPTARG" ;;
+    a) AUTO_NAME=1 AUTO_NAME_ASKED=1 ;;
+    A) AUTO_NAME=0 AUTO_NAME_ASKED=0 ;;
     m) MODE="$OPTARG" ;;
     r) DPI="$OPTARG" ;;
     q) QUALITY="$OPTARG" ;;
@@ -146,6 +163,129 @@ while getopts "o:n:m:r:q:l:b:d:sxTSOh" opt; do
   esac
 done
 
+# An explicit -n wins over -a.
+[[ -z "$NAME" ]] || AUTO_NAME=0
+# Skip naming, or with an explicit -a, fail with the reason.
+no_auto_name() {
+  ((AUTO_NAME_ASKED)) && die "$@"
+  log "$* (skipping naming; -A silences this)"
+  AUTO_NAME=0
+}
+
+# Swift helper behind auto-naming. Prints a short description of a
+# PDF's contents (e.g. "Acme Energy electricity bill"), or with --check,
+# just exits non-zero if the on-device model can't be used.
+#
+# Doesn't use @Generable for structured output: its macros only ship with
+# Xcode, and this must build with just the Command Line Tools. Asking for
+# issuer and kind on separate lines also stops the model from naming the
+# file after the recipient, which it did when asked for a name directly.
+namer_src() {
+  cat <<'SWIFT'
+import Foundation
+import FoundationModels
+import PDFKit
+
+func fail(_ message: String) -> Never {
+  FileHandle.standardError.write(Data("namer: \(message)\n".utf8))
+  exit(1)
+}
+
+// Permissive guardrails are meant for transforming the user's own text,
+// which is what this is. The default ones refused some ordinary letters
+// as "sensitive or unsafe".
+let model = SystemLanguageModel(
+  guardrails: .permissiveContentTransformations)
+if case .unavailable(let reason) = model.availability {
+  fail("Apple Intelligence model unavailable (\(reason))")
+}
+let args = CommandLine.arguments
+if args.count == 2 && args[1] == "--check" { exit(0) }
+guard args.count == 2 else { fail("usage: namer --check | namer FILE.pdf") }
+guard let pdf = PDFDocument(url: URL(fileURLWithPath: args[1])) else {
+  fail("can't open \(args[1])")
+}
+
+// The model's context is ~4K tokens, and the first page or two is
+// usually enough to tell what a document is.
+let limit = 3000
+var text = ""
+for i in 0..<pdf.pageCount where text.count < limit {
+  text += (pdf.page(at: i)?.string ?? "") + "\n"
+}
+text = String(text.prefix(limit))
+guard text.contains(where: \.isLetter) else { fail("no text found") }
+
+let session = LanguageModelSession(model: model, instructions: """
+  You name scanned paper documents from their OCR text. Answer in exactly \
+  two lines:
+  issuer: <name of the organisation or person that wrote or issued the \
+  document, usually in its letterhead or logo; just the name, no address; \
+  never the person it is addressed to>
+  kind: <what the document is, 1 to 4 words, e.g. electricity bill, \
+  appointment letter, receipt, payslip>
+  """)
+var issuer = ""
+var kind = ""
+do {
+  // Greedy: the same document always gets the same name. (sampling: is
+  // deprecated in newer SDKs, but its replacement is missing from older
+  // macOS 26 ones.)
+  let reply = try await session.respond(
+    to: "OCR text:\n\(text)", options: GenerationOptions(sampling: .greedy))
+  for line in reply.content.split(whereSeparator: \.isNewline) {
+    let parts = line.split(separator: ":", maxSplits: 1)
+    guard parts.count == 2 else { continue }
+    let value = parts[1].trimmingCharacters(in: .whitespaces)
+    switch parts[0].trimmingCharacters(in: .whitespaces).lowercased() {
+    case "issuer": issuer = value
+    case "kind": kind = value
+    default: break
+    }
+  }
+} catch {
+  fail("model failed: \(error)")
+}
+
+// "Bank Statement" -> "bank statement" to read naturally after the
+// issuer, but leave acronyms ("NHS letter", "PAYE notice") alone.
+kind = kind.split(separator: " ").map { word in
+  word.dropFirst().contains(where: \.isUppercase)
+    ? String(word) : word.lowercased()
+}.joined(separator: " ")
+// Keep it a safe, single-line file name: no path separators, colons
+// (shown as "/" in Finder), control characters or leading dots.
+var name = "\(issuer) \(kind)"
+  .components(separatedBy: CharacterSet(charactersIn: "/:")
+    .union(.controlCharacters).union(.whitespacesAndNewlines))
+  .filter { !$0.isEmpty }
+  .joined(separator: " ")
+while name.hasPrefix(".") { name.removeFirst() }
+name = String(name.prefix(80)).trimmingCharacters(in: .whitespaces)
+guard !name.isEmpty else { fail("model gave no usable name") }
+print(name)
+SWIFT
+}
+
+# Compile the helper into the cache, unless this version of it is already
+# there. The hash in the file name rebuilds it whenever namer_src changes.
+namer_build() {
+  local dir="${XDG_CACHE_HOME:-$HOME/.cache}/miniscan" hash
+  hash="$(namer_src | shasum -a 256 | cut -c1-12)"
+  NAMER="$dir/namer-$hash"
+  [[ -x "$NAMER" ]] && return 0
+  if ! command -v swiftc >/dev/null; then
+    log "no Swift to build the naming helper (xcode-select --install)"
+    return 1
+  fi
+  log "building Apple Intelligence naming helper (first use only)"
+  mkdir -p "$dir"
+  rm -f "$dir"/namer-*
+  namer_src >"$dir/namer.swift"
+  swiftc -O -suppress-warnings "$dir/namer.swift" -o "$NAMER.tmp" \
+    && mv "$NAMER.tmp" "$NAMER"
+}
+
 if ((SETUP)); then
   command -v brew >/dev/null || die "Homebrew is required: https://brew.sh"
   log "installing/updating Homebrew packages: ${BREW_DEPS[*]}"
@@ -158,6 +298,8 @@ if ((SETUP)); then
   # --refresh ignores uv's cached package index so the latest versions
   # are fetched; running --version just forces the environment to build.
   uv run --isolated --no-project --refresh "${UV_DEPS[@]}" ocrmypdf --version
+  # Optional, so don't fail setup over it.
+  namer_build || log "skipped the naming helper"
   log "setup complete"
   exit 0
 fi
@@ -183,8 +325,23 @@ if ((OCR)); then
     command -v ocrmypdf >/dev/null || missing+=(ocrmypdf)
   fi
 fi
+if ((AUTO_NAME && ! OCR)); then
+  # Without -a, -x just means "no naming" too.
+  ((AUTO_NAME_ASKED)) \
+    && die "-a reads the scan's text, so it can't be used with -x"
+  AUTO_NAME=0
+fi
 if ((${#missing[@]})); then
   die "missing: ${missing[*]}. Run '$(basename "$0") --setup' to install."
+fi
+if ((AUTO_NAME)); then
+  if ! namer_build; then
+    no_auto_name "couldn't build the naming helper"
+  # Apple Intelligence may be off or still downloading its model.
+  elif ! "$NAMER" --check; then
+    no_auto_name "naming needs Apple Intelligence; enable it in" \
+      "System Settings"
+  fi
 fi
 
 ocr() {
@@ -312,6 +469,23 @@ if ((OCR)); then
     "$WORK/ocr.log" >&2 || true
 else
   cp "$WORK/raw.pdf" "$OUT"
+fi
+
+if ((AUTO_NAME)); then
+  log "naming with Apple Intelligence"
+  # Naming is a nicety: on failure, keep the scan under its timestamp.
+  if ! title="$("$NAMER" "$OUT" 2>"$WORK/namer.log")"; then
+    cat "$WORK/namer.log" >&2
+    log "couldn't name the scan, kept as $OUT"
+  else
+    named="$OUT_DIR/$NAME $title.pdf"
+    if [[ -e "$named" ]]; then
+      log "$named already exists, kept as $OUT"
+    else
+      mv "$OUT" "$named"
+      OUT="$named"
+    fi
+  fi
 fi
 
 echo "$OUT"
