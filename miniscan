@@ -15,8 +15,7 @@
 # --with-tesseract-ocr uses Homebrew's ocrmypdf with Tesseract instead.
 #
 # By default the PDF is also named and titled after its contents, using
-# Apple Intelligence's on-device language model (macOS 26+) through a
-# small Swift helper compiled on first use.
+# Apple Intelligence's on-device language model through macOS 27's fm.
 #
 # Requires Homebrew. Run `miniscan --setup` once to install everything, and
 # again whenever you want to update.
@@ -63,7 +62,7 @@ SOURCE="ADF Duplex"
 # Too high and pages with just a line or two of text get dropped.
 SKIP_BLANK="${SCAN_SKIP_BLANK:-5}"
 NAME=""
-# On by default, but quietly skipped when it can't run (no Swift, Apple
+# On by default, but quietly skipped when it can't run (no fm, Apple
 # Intelligence off, -x). An explicit -a turns those into errors instead.
 AUTO_NAME="${SCAN_AUTO_NAME:-1}"
 AUTO_NAME_ASKED=0
@@ -173,120 +172,6 @@ no_auto_name() {
   AUTO_NAME=0
 }
 
-# Swift helper behind auto-naming. Prints a short description of a
-# PDF's contents (e.g. "Acme Energy electricity bill"), or with --check,
-# just exits non-zero if the on-device model can't be used.
-#
-# Doesn't use @Generable for structured output: its macros only ship with
-# Xcode, and this must build with just the Command Line Tools. Asking for
-# issuer and kind on separate lines also stops the model from naming the
-# file after the recipient, which it did when asked for a name directly.
-namer_src() {
-  cat <<'SWIFT'
-import Foundation
-import FoundationModels
-import PDFKit
-
-func fail(_ message: String) -> Never {
-  FileHandle.standardError.write(Data("namer: \(message)\n".utf8))
-  exit(1)
-}
-
-// Permissive guardrails are meant for transforming the user's own text,
-// which is what this is. The default ones refused some ordinary letters
-// as "sensitive or unsafe".
-let model = SystemLanguageModel(
-  guardrails: .permissiveContentTransformations)
-if case .unavailable(let reason) = model.availability {
-  fail("Apple Intelligence model unavailable (\(reason))")
-}
-let args = CommandLine.arguments
-if args.count == 2 && args[1] == "--check" { exit(0) }
-guard args.count == 2 else { fail("usage: namer --check | namer FILE.pdf") }
-guard let pdf = PDFDocument(url: URL(fileURLWithPath: args[1])) else {
-  fail("can't open \(args[1])")
-}
-
-// The model's context is ~4K tokens, and the first page or two is
-// usually enough to tell what a document is.
-let limit = 3000
-var text = ""
-for i in 0..<pdf.pageCount where text.count < limit {
-  text += (pdf.page(at: i)?.string ?? "") + "\n"
-}
-text = String(text.prefix(limit))
-guard text.contains(where: \.isLetter) else { fail("no text found") }
-
-let session = LanguageModelSession(model: model, instructions: """
-  You name scanned paper documents from their OCR text. Answer in exactly \
-  two lines:
-  issuer: <name of the organisation or person that wrote or issued the \
-  document, usually in its letterhead or logo; just the name, no address; \
-  never the person it is addressed to>
-  kind: <what the document is, 1 to 4 words, e.g. electricity bill, \
-  appointment letter, receipt, payslip>
-  """)
-var issuer = ""
-var kind = ""
-do {
-  // Greedy: the same document always gets the same name. (sampling: is
-  // deprecated in newer SDKs, but its replacement is missing from older
-  // macOS 26 ones.)
-  let reply = try await session.respond(
-    to: "OCR text:\n\(text)", options: GenerationOptions(sampling: .greedy))
-  for line in reply.content.split(whereSeparator: \.isNewline) {
-    let parts = line.split(separator: ":", maxSplits: 1)
-    guard parts.count == 2 else { continue }
-    let value = parts[1].trimmingCharacters(in: .whitespaces)
-    switch parts[0].trimmingCharacters(in: .whitespaces).lowercased() {
-    case "issuer": issuer = value
-    case "kind": kind = value
-    default: break
-    }
-  }
-} catch {
-  fail("model failed: \(error)")
-}
-
-// "Bank Statement" -> "bank statement" to read naturally after the
-// issuer, but leave acronyms ("NHS letter", "PAYE notice") alone.
-kind = kind.split(separator: " ").map { word in
-  word.dropFirst().contains(where: \.isUppercase)
-    ? String(word) : word.lowercased()
-}.joined(separator: " ")
-// Keep it a safe, single-line file name: no path separators, colons
-// (shown as "/" in Finder), control characters or leading dots.
-var name = "\(issuer) \(kind)"
-  .components(separatedBy: CharacterSet(charactersIn: "/:")
-    .union(.controlCharacters).union(.whitespacesAndNewlines))
-  .filter { !$0.isEmpty }
-  .joined(separator: " ")
-while name.hasPrefix(".") { name.removeFirst() }
-name = String(name.prefix(80)).trimmingCharacters(in: .whitespaces)
-guard !name.isEmpty else { fail("model gave no usable name") }
-print(name)
-SWIFT
-}
-
-# Compile the helper into the cache, unless this version of it is already
-# there. The hash in the file name rebuilds it whenever namer_src changes.
-namer_build() {
-  local dir="${XDG_CACHE_HOME:-$HOME/.cache}/miniscan" hash
-  hash="$(namer_src | shasum -a 256 | cut -c1-12)"
-  NAMER="$dir/namer-$hash"
-  [[ -x "$NAMER" ]] && return 0
-  if ! command -v swiftc >/dev/null; then
-    log "no Swift to build the naming helper (xcode-select --install)"
-    return 1
-  fi
-  log "building Apple Intelligence naming helper (first use only)"
-  mkdir -p "$dir"
-  rm -f "$dir"/namer-*
-  namer_src >"$dir/namer.swift"
-  swiftc -O -suppress-warnings "$dir/namer.swift" -o "$NAMER.tmp" \
-    && mv "$NAMER.tmp" "$NAMER"
-}
-
 if ((SETUP)); then
   command -v brew >/dev/null || die "Homebrew is required: https://brew.sh"
   log "installing/updating Homebrew packages: ${BREW_DEPS[*]}"
@@ -299,8 +184,6 @@ if ((SETUP)); then
   # --refresh ignores uv's cached package index so the latest versions
   # are fetched; running --version just forces the environment to build.
   uv run --isolated --no-project --refresh "${UV_DEPS[@]}" ocrmypdf --version
-  # Optional, so don't fail setup over it.
-  namer_build || log "skipped the naming helper"
   log "setup complete"
   exit 0
 fi
@@ -335,18 +218,50 @@ fi
 if ((${#missing[@]})); then
   die "missing: ${missing[*]}. Run '$(basename "$0") --setup' to install."
 fi
+# Whether the on-device model can be used right now. Not fm models' exit
+# status: that also covers Private Cloud Compute, which is unavailable
+# outside Terminal.app, so it fails even when the on-device model is fine.
+fm_ready() {
+  grep -q '✓ system' < <(fm models 2>/dev/null)
+}
+
 if ((AUTO_NAME)); then
-  if ! namer_build; then
-    no_auto_name "couldn't build the naming helper"
+  if ! command -v fm >/dev/null; then
+    no_auto_name "naming needs macOS 27 or later (for fm)"
+  elif ! fm license --status >/dev/null 2>&1; then
+    no_auto_name "naming needs Apple's fm terms accepted: sudo fm license"
   # Apple Intelligence may be off or still downloading its model.
-  elif ! "$NAMER" --check; then
+  elif ! fm_ready; then
     no_auto_name "naming needs Apple Intelligence; enable it in" \
       "System Settings"
   fi
 fi
 
-# Credit miniscan as the PDF's creator, and set its title (shown by some
-# viewers and searched by Spotlight) if there is one. The OCR tools'
+# Describe a scan from its OCR text on stdin, as JSON with its issuer
+# and kind. Asking for these separately, with "never the recipient",
+# stops the model naming files after whoever they're addressed to.
+# Greedy: the same document always gets the same name. Permissive
+# guardrails are meant for transforming the user's own text, which is
+# what this is; the default ones refused some ordinary letters.
+describe() {
+  local issuer kind schema
+  issuer="Name of the organisation or person that wrote or issued the"
+  issuer+=" document, usually in its letterhead or logo. Just the name, no"
+  issuer+=" address. Never the person it is addressed to."
+  kind="What the document is, 1 to 4 words, e.g. electricity bill,"
+  kind+=" appointment letter, receipt, payslip."
+  schema="$(fm schema object --name DocumentName \
+    --string issuer --description "$issuer" \
+    --string kind --description "$kind")"
+  fm respond --greedy --no-stream \
+    --guardrails permissive-content-transformations \
+    --instructions "You name scanned paper documents from their OCR text." \
+    --schema "$schema"
+}
+
+# Credit miniscan as the PDF's creator and, given describe's JSON, turn
+# it into a file-name-safe description, set it as the title (shown by
+# some viewers and searched by Spotlight) and print it. The OCR tools'
 # credit moves from Creator to Producer, replacing pikepdf's, as they did
 # the actual encoding. pikepdf comes with ocrmypdf in the uv environment,
 # and open_metadata() updates both copies of each field (Info and XMP),
@@ -354,8 +269,27 @@ fi
 # so this never waits on a download.
 set_pdf_metadata() {
   uv run --isolated --no-project --offline "${UV_DEPS[@]}" python -I -c '
-import sys, pikepdf
-path, title = sys.argv[1:]
+import json, sys, pikepdf
+path, described = sys.argv[1:]
+title = ""
+if described:
+    try:
+        with open(described) as f:
+            answer = json.load(f)
+        issuer = str(answer["issuer"])
+        # "Bank Statement" -> "bank statement" to read naturally after
+        # the issuer, but leave acronyms ("NHS letter") alone.
+        kind = " ".join(
+            word if any(c.isupper() for c in word[1:]) else word.lower()
+            for word in str(answer["kind"]).split())
+        # A safe, single-line file name: no path separators, colons
+        # (shown as "/" in Finder), control characters or leading dots.
+        title = "".join(
+            " " if c in "/:" or not c.isprintable() else c
+            for c in f"{issuer} {kind}")
+        title = " ".join(title.split()).lstrip(". ")[:80].strip()
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"unusable description from the model: {e!r}", file=sys.stderr)
 with pikepdf.open(path, allow_overwriting_input=True) as pdf:
     tools = str(pdf.docinfo.get("/Creator", ""))
     with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
@@ -365,6 +299,7 @@ with pikepdf.open(path, allow_overwriting_input=True) as pdf:
         if title:
             meta["dc:title"] = title
     pdf.save()
+print(title)
 ' "$@"
 }
 
@@ -478,7 +413,11 @@ img2pdf "${jpgs[@]}" -o "$WORK/raw.pdf"
 
 if ((OCR)); then
   log "running OCR ($ENGINE, $LANGS)"
-  if ! ocr "$WORK/raw.pdf" "$OUT" 2>"$WORK/ocr.log"; then
+  # Naming reads the recognised text from here.
+  sidecar=()
+  ((AUTO_NAME)) && sidecar=(--sidecar "$WORK/text.txt")
+  if ! ocr ${sidecar[@]+"${sidecar[@]}"} "$WORK/raw.pdf" "$OUT" \
+    2>"$WORK/ocr.log"; then
     cat "$WORK/ocr.log" >&2
     # Keep the scan so the paper doesn't need feeding again.
     rm -f "$OUT"
@@ -495,29 +434,36 @@ else
   cp "$WORK/raw.pdf" "$OUT"
 fi
 
-title=""
+# Naming and metadata are niceties: on failure, keep the scan as it is.
+described=""
 if ((AUTO_NAME)); then
   log "naming with Apple Intelligence"
-  # Naming is a nicety: on failure, keep the scan under its timestamp.
-  if ! title="$("$NAMER" "$OUT" 2>"$WORK/namer.log")"; then
-    cat "$WORK/namer.log" >&2
-    log "couldn't name the scan, kept as $OUT"
+  # The model's context is ~4K tokens, and the first page or two is
+  # usually enough to tell what a document is. iconv -c drops a character
+  # head may have cut in half.
+  if head -c 3000 "$WORK/text.txt" | iconv -c -f UTF-8 -t UTF-8 \
+    | describe >"$WORK/description.json" 2>"$WORK/describe.log"; then
+    described="$WORK/description.json"
   else
-    named="$OUT_DIR/$NAME $title.pdf"
-    if [[ -e "$named" ]]; then
-      log "$named already exists, kept as $OUT"
-    else
-      mv "$OUT" "$named"
-      OUT="$named"
-    fi
+    cat "$WORK/describe.log" >&2
   fi
 fi
-
-# Metadata is a nicety too, so don't fail the scan over it.
-if command -v uv >/dev/null \
-  && ! set_pdf_metadata "$OUT" "$title" 2>"$WORK/metadata.log"; then
+title=""
+if command -v uv >/dev/null; then
+  title="$(set_pdf_metadata "$OUT" "$described" 2>"$WORK/metadata.log")" \
+    || log "couldn't set the PDF metadata"
   cat "$WORK/metadata.log" >&2
-  log "couldn't set the PDF metadata"
+fi
+if ((AUTO_NAME)); then
+  named="$OUT_DIR/$NAME $title.pdf"
+  if [[ -z "$title" ]]; then
+    log "couldn't name the scan, kept as $OUT"
+  elif [[ -e "$named" ]]; then
+    log "$named already exists, kept as $OUT"
+  else
+    mv "$OUT" "$named"
+    OUT="$named"
+  fi
 fi
 
 echo "$OUT"
