@@ -34,18 +34,15 @@ scanner.
 Load paper and run:
 
 ```sh
-miniscan         # duplex, colour, 300dpi, saved to ~/Scans/YYYY-MM-DD_HHMMSS.pdf
+miniscan         # duplex, colour, 300dpi, saved to ~/Scans/
 miniscan -O      # same, then open the PDF
-miniscan -A      # don't add what it is to the name (see below)
+miniscan -A      # don't add what it is to the name
 ```
 
-By default, the file name also says what the scan is, e.g.
-`2026-12-18_143012 Acme Energy electricity bill.pdf`, and so does the PDF's
-title. Apple Intelligence's on-device model suggests the description from the
-scan's text, through macOS 27's `fm` command. Nothing leaves the Mac. `fm`
-needs its terms accepted once, with `sudo fm license`. Without `fm` or Apple
-Intelligence, scans just keep their timestamp name. `-A` or `SCAN_AUTO_NAME=0`
-turns naming off, and `-a` makes it an error if naming can't run.
+Scans are timestamped (e.g. `2026-12-18 at 14.30.12.pdf`) and, when possible,
+automatically named (e.g. `2026-12-18 at 14.30.12 - MomCorp invoice.pdf`) by
+Apple Intelligence's on-device model via the `fm` offline command-line utility.
+You'll need macOS 27 for that.
 
 See `miniscan --help` for all options (output folder, file name, colour mode,
 resolution, OCR language, single-sided, Tesseract OCR, and more).

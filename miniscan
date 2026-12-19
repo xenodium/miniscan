@@ -89,10 +89,10 @@ Scan all pages in the feeder to a single searchable PDF.
 
 Options:
   -o DIR      Output directory (default: $OUT_DIR, env SCAN_DIR)
-  -n NAME     File name without .pdf (default: YYYY-MM-DD_HHMMSS)
+  -n NAME     File name without .pdf (default: "YYYY-MM-DD at HH.MM.SS")
   -a          Fail if the file can't be named after its contents. Naming
               is on by default whenever Apple Intelligence is available,
-              e.g. "YYYY-MM-DD_HHMMSS Acme Energy electricity bill"
+              e.g. "YYYY-MM-DD at HH.MM.SS - MomCorp invoice"
   -A          Don't name the file after its contents
               (env SCAN_AUTO_NAME=0)
   -m MODE     Color | Gray | Lineart (default: $MODE, env SCAN_MODE)
@@ -352,7 +352,8 @@ if [[ -z "$DEVICE" ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
-[[ -n "$NAME" ]] || NAME="$(date +%F_%H%M%S)"
+# Like macOS screenshots. Finder doesn't allow colons in names.
+[[ -n "$NAME" ]] || NAME="$(date '+%F at %H.%M.%S')"
 OUT="$OUT_DIR/$NAME.pdf"
 [[ ! -e "$OUT" ]] || die "$OUT already exists"
 
@@ -455,7 +456,7 @@ if command -v uv >/dev/null; then
   cat "$WORK/metadata.log" >&2
 fi
 if ((AUTO_NAME)); then
-  named="$OUT_DIR/$NAME $title.pdf"
+  named="$OUT_DIR/$NAME - $title.pdf"
   if [[ -z "$title" ]]; then
     log "couldn't name the scan, kept as $OUT"
   elif [[ -e "$named" ]]; then
