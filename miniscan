@@ -48,9 +48,10 @@ MODE="${SCAN_MODE:-Color}"
 # 300dpi is the sweet spot for OCR. The driver's default of 600 doubles
 # scan time and quadruples file size with no OCR benefit.
 DPI="${SCAN_DPI:-300}"
-# JPEG quality 80 keeps text crisp at ~1.2MB per colour page; the
-# uncompressed scan is ~16MB per page.
-QUALITY="${SCAN_QUALITY:-80}"
+# JPEG quality 60 looks the same as 80 at 2x zoom at half the size:
+# ~0.65MB for a colour page of textured envelope paper, less for plain
+# paper. The uncompressed scan is ~16MB per page.
+QUALITY="${SCAN_QUALITY:-60}"
 # OCR language(s), Tesseract-style codes (also accepted by appleocr).
 # Add jpn (e.g. eng+jpn) for Japanese; with only eng, Japanese text gets
 # a space between every character, which breaks search.
