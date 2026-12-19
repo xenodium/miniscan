@@ -14,9 +14,9 @@
 # plugin, run in an isolated uv environment.
 # --with-tesseract-ocr uses Homebrew's ocrmypdf with Tesseract instead.
 #
-# By default the PDF is also named after its contents, using Apple
-# Intelligence's on-device language model (macOS 26+) through a small
-# Swift helper compiled on first use.
+# By default the PDF is also named and titled after its contents, using
+# Apple Intelligence's on-device language model (macOS 26+) through a
+# small Swift helper compiled on first use.
 #
 # Requires Homebrew. Run `miniscan --setup` once to install everything, and
 # again whenever you want to update.
@@ -344,6 +344,29 @@ if ((AUTO_NAME)); then
   fi
 fi
 
+# Credit miniscan as the PDF's creator, and set its title (shown by some
+# viewers and searched by Spotlight) if there is one. The OCR tools'
+# credit moves from Creator to Producer, replacing pikepdf's, as they did
+# the actual encoding. pikepdf comes with ocrmypdf in the uv environment,
+# and open_metadata() updates both copies of each field (Info and XMP),
+# which PDF/A needs to match. --offline: only if uv already has pikepdf,
+# so this never waits on a download.
+set_pdf_metadata() {
+  uv run --isolated --no-project --offline "${UV_DEPS[@]}" python -I -c '
+import sys, pikepdf
+path, title = sys.argv[1:]
+with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+    tools = str(pdf.docinfo.get("/Creator", ""))
+    with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
+        meta["xmp:CreatorTool"] = "miniscan (github.com/xenodium/miniscan)"
+        if tools:
+            meta["pdf:Producer"] = tools
+        if title:
+            meta["dc:title"] = title
+    pdf.save()
+' "$@"
+}
+
 ocr() {
   local common=(
     # Turn sideways/upside-down pages upright. Envelopes and letters fed
@@ -471,6 +494,7 @@ else
   cp "$WORK/raw.pdf" "$OUT"
 fi
 
+title=""
 if ((AUTO_NAME)); then
   log "naming with Apple Intelligence"
   # Naming is a nicety: on failure, keep the scan under its timestamp.
@@ -486,6 +510,13 @@ if ((AUTO_NAME)); then
       OUT="$named"
     fi
   fi
+fi
+
+# Metadata is a nicety too, so don't fail the scan over it.
+if command -v uv >/dev/null \
+  && ! set_pdf_metadata "$OUT" "$title" 2>"$WORK/metadata.log"; then
+  cat "$WORK/metadata.log" >&2
+  log "couldn't set the PDF metadata"
 fi
 
 echo "$OUT"
